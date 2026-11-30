@@ -2291,6 +2291,23 @@ const Store = {
     S.gastos = S.gastos.filter(x => x.id !== id);
     if(this.mode !== 'firestore') this.saveLocal();
   },
+  async deleteGastos(ids){
+    const list = (ids||[]).filter(Boolean);
+    if(!list.length) return;
+    if(this.mode === 'firestore'){
+      for(let i=0; i<list.length; i+=450){
+        const chunk = list.slice(i, i+450);
+        const batch = this.fdb.batch();
+        chunk.forEach(id => batch.delete(this.fdb.collection('gastos').doc(id)));
+        await batch.commit();
+      }
+      S.gastos = S.gastos.filter(g => !list.includes(g.id));
+    } else {
+      const set = new Set(list);
+      S.gastos = S.gastos.filter(g => !set.has(g.id));
+      this.saveLocal();
+    }
+  },
   async recalcProductCosts(matIds){
     const ids = Array.isArray(matIds) ? matIds : null;
     const affected = S.products.filter(p => {
@@ -3619,31 +3636,107 @@ function markWeekClosed(key){
   weekClosed = weekClosed.slice(-120);
   saveWeekClosed();
 }
-function ordersToExcelRows(list){
-  const head = ['Folio','Fecha','Cliente','Teléfono','Entrega','Notas','Pago','Estado','Empleado','Items','Total'];
-  const escCell = v => String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  const row = cells => `<tr>${cells.map(c => `<td>${escCell(c)}</td>`).join('')}</tr>`;
-  const rows = (list||[]).map(p => row([
-    p.folio ?? '',
-    fmtDate(p.date),
-    p.name || '',
-    p.phone || '',
-    p.entrega || '',
-    p.notas || '',
-    metodoInfo(p.metodo).label,
-    p.status || '',
-    p.employee || p.vendedor || p.empleado || 'Caja principal',
-    (p.items||[]).map(i=>`${i.qty}x ${i.name}`).join(' | '),
-    Number(p.total)||0
-  ]));
-  return `\uFEFF<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="UTF-8"><!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Pedidos</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]--></head><body><table border="1"><thead><tr>${head.map(h=>`<th>${escCell(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></body></html>`;
+function normTxt(s){
+  return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
 }
-function downloadWeekExcel(key, label, orders){
-  const list = (orders||[]).slice().sort((a,b)=> (Number(a.folio)||0) - (Number(b.folio)||0) || (orderDate(a)-orderDate(b)));
+function isEmployeeExpenseGasto(g){
+  const c = normTxt(g?.categoria);
+  const n = normTxt(g?.concepto);
+  return /(mano de obra|emplead|nomina|personal|externo|externa)/.test(c) || /(mano de obra|emplead|nomina|personal externo|externo)/.test(n);
+}
+function gastosForPeriod(mode, key){
+  const p = periodInfo(mode, key);
+  return (S.gastos||[]).filter(g => {
+    const raw = g.fecha || g.ts;
+    const d = raw ? new Date(raw) : (Number(g.ts) ? new Date(Number(g.ts)) : null);
+    if(!d || isNaN(d.getTime())) return false;
+    return d >= p.start && d < p.end;
+  });
+}
+function ordersToExcelRows(list, meta={}){
+  const escCell = v => String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const th = h => `<th style="background:#2a120f;color:#fff3d6;border:1px solid #8b6b3d;padding:8px;text-align:left;font-size:12px">${escCell(h)}</th>`;
+  const td = (v, style='') => `<td style="border:1px solid #d8c7a3;padding:7px;font-size:12px;${style}">${escCell(v)}</td>`;
+  const row = cells => `<tr>${cells.join('')}</tr>`;
+  const orders = (list||[]).slice().sort((a,b)=> (Number(a.folio)||0) - (Number(b.folio)||0) || (orderDate(a)-orderDate(b)));
+  const gastos = Array.isArray(meta.gastos) ? meta.gastos : [];
+  const empGastos = gastos.filter(isEmployeeExpenseGasto);
+  const totalVentas = orders.filter(o=>o.status!=='Cancelado').reduce((s,o)=>s+orderTotal(o),0);
+  const totalPedidos = orders.length;
+  const totalGastos = gastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
+  const totalEmp = empGastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
+  const neto = totalVentas - totalGastos;
+
+  const summary = `
+    <table style="border-collapse:collapse;margin-bottom:18px;width:100%;max-width:760px">
+      <tr><td colspan="2" style="background:#4a1f1a;color:#fff3d6;padding:12px;font-size:18px;font-weight:bold;border:1px solid #8b6b3d">GOSTO BURRITOS — Cierre semanal</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Periodo</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(meta.label||'')}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Generado</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(new Date().toLocaleString('es-CO'))}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Pedidos</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(totalPedidos)}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Ventas válidas</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalVentas))}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Gastos del periodo</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalGastos))}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Gastos empleados/externos eliminados</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalEmp))}</td></tr>
+      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Resultado (ventas - gastos)</td><td style="padding:8px;border:1px solid #d8c7a3;font-weight:bold">${escCell(money(neto))}</td></tr>
+    </table>`;
+
+  const headOrders = ['Folio','Fecha','Cliente','Teléfono','Entrega','Notas','Pago','Estado','Empleado','Items','Total'];
+  const orderRows = orders.map(p => row([
+    td(p.folio ?? ''),
+    td(fmtDate(p.date)),
+    td(p.name || ''),
+    td(p.phone || ''),
+    td(p.entrega || ''),
+    td(p.notas || ''),
+    td(metodoInfo(p.metodo).label),
+    td(p.status || ''),
+    td(p.employee || p.vendedor || p.empleado || 'Caja principal'),
+    td((p.items||[]).map(i=>`${i.qty}x ${i.name}`).join(' | ')),
+    td(Number(p.total)||0, 'text-align:right;mso-number-format:"$#,##0";')
+  ])).join('');
+
+  const headG = ['Fecha','Concepto','Categoría','Valor','Creado por','Tipo'];
+  const gastoRows = gastos.map(g => {
+    const emp = isEmployeeExpenseGasto(g);
+    return row([
+      td(g.fecha||''),
+      td(g.concepto||'Gasto'),
+      td(g.categoria||'General'),
+      td(Number(g.valor)||0, 'text-align:right;mso-number-format:"$#,##0";'),
+      td(g.creadoPor||''),
+      td(emp ? 'Empleado/externo (eliminado en cierre)' : 'Gasto', emp ? 'color:#8b0000;font-weight:bold' : '')
+    ]);
+  }).join('');
+
+  return `\uFEFF<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+  <head><meta charset="UTF-8">
+  <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets>
+    <x:ExcelWorksheet><x:Name>Cierre</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet>
+  </x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->
+  <style>body{font-family:Arial,sans-serif;color:#2a120f} table{border-collapse:collapse} h2{color:#4a1f1a;margin:18px 0 8px}</style>
+  </head><body>
+    ${summary}
+    <h2>Pedidos</h2>
+    <table style="border-collapse:collapse;width:100%">
+      <thead><tr>${headOrders.map(th).join('')}</tr></thead>
+      <tbody>${orderRows || `<tr><td colspan="11" style="padding:10px;border:1px solid #d8c7a3">Sin pedidos</td></tr>`}</tbody>
+    </table>
+    <h2>Gastos del periodo</h2>
+    <table style="border-collapse:collapse;width:100%;max-width:980px">
+      <thead><tr>${headG.map(th).join('')}</tr></thead>
+      <tbody>${gastoRows || `<tr><td colspan="6" style="padding:10px;border:1px solid #d8c7a3">Sin gastos</td></tr>`}</tbody>
+    </table>
+  </body></html>`;
+}
+function downloadWeekExcel(key, label, orders, gastos=[]){
   const safe = String(key||'semana').replace(/[^a-z0-9\-_:]/gi,'_');
-  const name = `gosto-pedidos-${safe}.xls`;
-  download(name, ordersToExcelRows(list), 'application/vnd.ms-excel;charset=utf-8;');
+  const name = `gosto-cierre-${safe}.xls`;
+  download(name, ordersToExcelRows(orders, { label, gastos }), 'application/vnd.ms-excel;charset=utf-8;');
   return name;
+}
+function sendWeekToWhatsApp(phone, text){
+  const url = `https://wa.me/${String(phone||'').replace(/\D/g,'')}?text=${encodeURIComponent(text)}`;
+  try{ window.open(url, '_blank'); }catch(e){}
+  return url;
 }
 function weekStart(d){
   const x = new Date(d); x.setHours(0,0,0,0);
@@ -3762,16 +3855,45 @@ async function autoCloseWeekIfNeeded(force=false){
     for(const key of toClose){
       const list = groups.get(key) || [];
       if(!list.length){ markWeekClosed(key); continue; }
-      // Guardar snapshot del reporte con pedidos
-      upsertReport('semanal', key);
-      // Exportar Excel
       const info = periodInfo('semanal', key);
-      downloadWeekExcel(key, info.label, list);
+      const gastosPeriodo = gastosForPeriod('semanal', key);
+      const empGastos = gastosPeriodo.filter(isEmployeeExpenseGasto);
+      const totalVentas = list.filter(o=>o.status!=='Cancelado').reduce((s,o)=>s+orderTotal(o),0);
+      const totalGastos = gastosPeriodo.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
+      const totalEmp = empGastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
+
+      // Guardar snapshot del reporte con pedidos y gastos
+      const snap = upsertReport('semanal', key);
+      snap.gastos = gastosPeriodo.map(g => ({...g}));
+      snap.empGastosEliminados = empGastos.map(g => ({...g}));
+      saveReportHistory();
+
+      // Exportar Excel con mejor presentación
+      downloadWeekExcel(key, info.label, list, gastosPeriodo);
+
+      // Eliminar gastos de empleados/externos del periodo
+      if(empGastos.length) await Store.deleteGastos(empGastos.map(g=>g.id).filter(Boolean));
+
       // Eliminar pedidos de esa semana (reinicio)
       const ids = list.map(o => o.id).filter(Boolean);
       await Store.deleteOrders(ids);
       markWeekClosed(key);
-      toast(`Semana cerrada: ${info.label}. Se descargó Excel y se reiniciaron ${list.length} pedido(s).`, 'ok', 4200);
+
+      // Enviar resumen por WhatsApp (abre chat con mensaje prellenado)
+      const waText = [
+        `*GOSTO BURRITOS - Cierre semanal*`,
+        `Periodo: ${info.label}`,
+        `Pedidos: ${list.length}`,
+        `Ventas válidas: ${money(totalVentas)}`,
+        `Gastos del periodo: ${money(totalGastos)}`,
+        `Gastos empleados/externos eliminados: ${money(totalEmp)}`,
+        `Resultado: ${money(totalVentas - totalGastos)}`,
+        ``,
+        `Se descargó el Excel del cierre. Por favor adjunta el archivo Excel en este chat.`
+      ].join('\n');
+      sendWeekToWhatsApp('573215044698', waText);
+
+      toast(`Semana cerrada: ${info.label}. Excel descargado, ${empGastos.length} gasto(s) de empleado/externo eliminado(s), ${list.length} pedido(s) reiniciado(s).`, 'ok', 5200);
     }
     if(adminOK) render();
   }catch(e){
@@ -5367,8 +5489,9 @@ document.addEventListener('click', async e => {
       const key = el.dataset.k || periodKey(mode, new Date());
       const rep = reportHistory.find(r => r.mode===mode && r.key===key) || reportSnapshot(mode, key);
       const list = Array.isArray(rep.orders) ? rep.orders : reportSnapshot(mode, key).orders;
-      if(!list.length) return toast('No hay pedidos para exportar en este periodo','err');
-      downloadWeekExcel(key, rep.label || key, list);
+      const gastos = Array.isArray(rep.gastos) ? rep.gastos : gastosForPeriod(mode, key);
+      if(!list.length && !gastos.length) return toast('No hay datos para exportar en este periodo','err');
+      downloadWeekExcel(key, rep.label || key, list, gastos);
       toast('Excel descargado: ' + (rep.label||key));
       break;
     }
