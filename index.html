@@ -1687,11 +1687,14 @@ let invFilter='Todos', recipeEditId=null, recipeDraft=null, editMatId=null;
 let eCart={}, eMetodo='efectivo';
 try { eMetodo = localStorage.getItem('gosto_metodo') || 'efectivo'; } catch(e){ eMetodo = 'efectivo'; }
 const KREP = 'gosto_reportes_v1';
-const KWEEKCLOSE = 'gosto_week_closed_v1';
 let reportMode='semanal', reportSel=null;
 let reportHistory = (()=>{ try{ const v=JSON.parse(localStorage.getItem(KREP)||'null'); return Array.isArray(v)?v:[]; }catch(e){ return []; } })();
-let weekClosed = (()=>{ try{ const v=JSON.parse(localStorage.getItem(KWEEKCLOSE)||'null'); return Array.isArray(v)?v:[]; }catch(e){ return []; } })();
-let closingWeek = false;
+const KCIERRE = 'gosto_cierres_v1';
+let weeklyClosures = (()=>{ try{ const v=JSON.parse(localStorage.getItem(KCIERRE)||'null'); return Array.isArray(v)?v:[]; }catch(e){ return []; } })();
+let closureMonth = '';
+let closureWeek = '';
+let autoCloseRunning = false, autoCloseWeekDone = '';
+let autoCloseTimer = null;
 
 /* ─────────── UTILIDADES ─────────── */
 const $  = s => document.querySelector(s);
@@ -2291,23 +2294,6 @@ const Store = {
     S.gastos = S.gastos.filter(x => x.id !== id);
     if(this.mode !== 'firestore') this.saveLocal();
   },
-  async deleteGastos(ids){
-    const list = (ids||[]).filter(Boolean);
-    if(!list.length) return;
-    if(this.mode === 'firestore'){
-      for(let i=0; i<list.length; i+=450){
-        const chunk = list.slice(i, i+450);
-        const batch = this.fdb.batch();
-        chunk.forEach(id => batch.delete(this.fdb.collection('gastos').doc(id)));
-        await batch.commit();
-      }
-      S.gastos = S.gastos.filter(g => !list.includes(g.id));
-    } else {
-      const set = new Set(list);
-      S.gastos = S.gastos.filter(g => !set.has(g.id));
-      this.saveLocal();
-    }
-  },
   async recalcProductCosts(matIds){
     const ids = Array.isArray(matIds) ? matIds : null;
     const affected = S.products.filter(p => {
@@ -2383,13 +2369,12 @@ const Store = {
     else { S.orders = S.orders.filter(o => o.id !== id); this.saveLocal(); this.notifyLocal(); }
   },
   async deleteOrders(ids){
-    const list = (ids||[]).filter(Boolean);
+    const list = [...new Set((ids||[]).filter(Boolean))];
     if(!list.length) return;
     if(this.mode === 'firestore'){
-      for(let i=0; i<list.length; i+=450){
-        const chunk = list.slice(i, i+450);
+      for(let i=0;i<list.length;i+=400){
         const batch = this.fdb.batch();
-        chunk.forEach(id => batch.delete(this.fdb.collection('orders').doc(id)));
+        list.slice(i,i+400).forEach(id => batch.delete(this.fdb.collection('orders').doc(id)));
         await batch.commit();
       }
     } else {
@@ -2645,6 +2630,13 @@ function afterRender(){
   const h = $('#heroImg');
   if(h) h.addEventListener('load', function(){ this.classList.add('ok'); }, { once:true });
   if(S.ready&&!isAdmin&&!isEmployee){ initBurgerAnim(); initMenuAnim(); }
+  clearInterval(autoCloseTimer);
+  autoCloseTimer = null;
+  if(S.ready&&isAdmin&&adminOK&&!isEmployee){
+    autoClosePastWeeks();
+    /* si el panel queda abierto, revisar de nuevo sin recargar */
+    autoCloseTimer = setInterval(()=>{ autoClosePastWeeks(); }, 5*60*1000);
+  }
 }
 function bootView(){
   return `<div class="bootwrap"><div class="bootspin"></div><h1>Cargando ${esc(negocio().nombre)}…</h1>
@@ -3225,7 +3217,6 @@ async function doLogin(){
     S.user = cred.user; adminOK = true;
     await Store.loadMaterials(); await Store.loadStock();
     render(); startWatch(); toast('Sesión iniciada');
-    autoCloseWeekIfNeeded().catch(console.warn);
   }catch(e){
     const code = e?.code || '';
     const msg = /invalid-credential|wrong-password|user-not-found/.test(code) ? 'Correo o contraseña incorrectos.'
@@ -3246,7 +3237,6 @@ function checkPin(){
     sessionStorage.setItem('gosto_admin','1');
     sessionStorage.removeItem('gosto_tries'); sessionStorage.removeItem('gosto_lock');
     adminOK = true; render(); toast('Sesión iniciada');
-    autoCloseWeekIfNeeded().catch(console.warn);
   }else{
     const t = tries + 1;
     sessionStorage.setItem('gosto_tries', t);
@@ -3417,12 +3407,31 @@ function panelResumen(){
 /* ─────────── PANEL: REPORTES (DIARIO / SEMANAL) ─────────── */
 function panelReportes(){
   syncReportHistory();
-  autoCloseWeekIfNeeded().catch(console.warn);
+  ensureClosureSelection();
   const found = reportSel ? reportHistory.find(r => r.mode===reportMode && r.key===reportSel) : null;
   if(reportSel && !found) reportSel = null;
   const r = found || reportSnapshot(reportMode, periodKey(reportMode, new Date()));
   const archived = !!found;
   const saved = reportHistory.filter(x => x.mode===reportMode).length;
+  const months = [...new Set(weeklyClosures.map(c=>c.month))].sort().reverse();
+  const monthOpts = (months.length?months:[monthKeyFromDate(new Date())]).map(m=>`<option value="${esc(m)}" ${m===closureMonth?'selected':''}>${esc(monthLabel(m))}</option>`).join('');
+  const weekOpts = weeklyClosures.filter(c=>c.month===closureMonth).sort((a,b)=>(b.from||0)-(a.from||0))
+    .map(c=>`<option value="${esc(c.key)}" ${c.key===closureWeek?'selected':''}>${esc(c.label)}</option>`).join('');
+  const selClosure = closureByKey(closureWeek) || weeklyClosures.filter(c=>c.month===closureMonth)[0] || null;
+  const closureCard = selClosure ? `
+      <div class="rep-kpis" style="margin-top:10px">
+        <div class="rep-kpi"><span>Ventas</span><b>${money(selClosure.ventas)}</b></div>
+        <div class="rep-kpi"><span>Pedidos</span><b>${selClosure.pedidos}</b></div>
+        <div class="rep-kpi"><span>Unidades</span><b>${selClosure.unidades}</b></div>
+        <div class="rep-kpi"><span>Ganancia</span><b>${money(selClosure.ganancia)}</b></div>
+      </div>
+      <p class="rep-note">Archivo creado: ${new Date(selClosure.createdAt||selClosure.saved||Date.now()).toLocaleString('es-CO')} · ${selClosure.rows?.length||0} pedidos guardados en este cierre.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+        <button class="mini-btn" data-act="closurepdf" data-k="${esc(selClosure.key)}">${I.dl} PDF</button>
+        <button class="mini-btn" data-act="closurexls" data-k="${esc(selClosure.key)}">${I.dl} Excel</button>
+        <button class="mini-btn" data-act="closurewa" data-k="${esc(selClosure.key)}">${I.phone} WhatsApp 3215044698</button>
+      </div>
+  ` : `<div class="chart-empty">No hay cierres guardados para este mes. Al terminar el domingo (cuando se abre el panel el lunes o después), la semana anterior se archiva sola y se limpian sus pedidos.</div>`;
   return `
   <div class="rep-head">
     <div class="rep-switch" role="group" aria-label="Tipo de reporte">
@@ -3430,7 +3439,6 @@ function panelReportes(){
       <button class="chip" data-act="repmode" data-v="semanal" aria-pressed="${reportMode==='semanal'}">Semanal</button>
     </div>
     <div class="rep-head-actions">
-      <button class="mini-btn" data-act="repexcel" data-k="${esc(r.key)}" data-mode="${esc(reportMode)}">${I.dl} Excel</button>
       ${archived ? `<button class="mini-btn" data-act="repcurrent">${I.back} Periodo actual</button>`
                  : `<button class="mini-btn" data-act="repsave">${I.check} Guardar cierre</button>`}
     </div>
@@ -3445,6 +3453,29 @@ function panelReportes(){
         <span class="dash-badge">${saved} guardados</span>
       </div>
       <div class="acard-b">${reportHistoryHTML()}</div>
+    </section>
+  </div>
+
+  <div class="dash-grid">
+    <section class="acard span-12">
+      <div class="acard-h">
+        <div><h2>Archivos semanales (PDF / Excel)</h2><p class="dash-sub">Selecciona mes y semana para descargar los documentos guardados</p></div>
+        <span class="dash-badge">${weeklyClosures.length} cierres</span>
+      </div>
+      <div class="acard-b">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:12px">
+          <div class="field" style="margin:0"><label>Mes</label>
+            <select class="inp" id="closureMonthSel" data-act="closuremonth">${monthOpts}</select>
+          </div>
+          <div class="field" style="margin:0"><label>Semana</label>
+            <select class="inp" id="closureWeekSel" data-act="closureweek">${weekOpts || '<option value="">Sin semanas</option>'}</select>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+          <button class="mini-btn" data-act="closureclose">${I.check} Cerrar semana pasada ahora</button>
+        </div>
+        ${closureCard}
+      </div>
     </section>
   </div>`;
 }
@@ -3486,7 +3517,7 @@ function reportBodyHTML(r, archived){
     <div class="acard-b">
       ${repKpisHTML(r)}
       <p class="rep-note">${reportMode==='semanal'
-        ? 'Al terminar la semana, el sistema cierra automáticamente los pedidos de la semana anterior, descarga un Excel con el detalle y reinicia los pedidos para iniciar la nueva semana. Los cierres quedan guardados en el historial.'
+        ? 'La semana se reinicia cada lunes. Los cierres de las semanas anteriores quedan guardados en el historial.'
         : 'El día se reinicia cada medianoche. Los cierres de los días anteriores quedan guardados en el historial.'}</p>
     </div>
   </section>
@@ -3626,118 +3657,6 @@ function dashboardStats(){
 function saveReportHistory(){
   try{ localStorage.setItem(KREP, JSON.stringify(reportHistory.slice(0,120))); }catch(e){}
 }
-function saveWeekClosed(){
-  try{ localStorage.setItem(KWEEKCLOSE, JSON.stringify(weekClosed.slice(0,120))); }catch(e){}
-}
-function isWeekClosed(key){ return weekClosed.includes(key); }
-function markWeekClosed(key){
-  if(!key || weekClosed.includes(key)) return;
-  weekClosed.push(key);
-  weekClosed = weekClosed.slice(-120);
-  saveWeekClosed();
-}
-function normTxt(s){
-  return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
-}
-function isEmployeeExpenseGasto(g){
-  const c = normTxt(g?.categoria);
-  const n = normTxt(g?.concepto);
-  return /(mano de obra|emplead|nomina|personal|externo|externa)/.test(c) || /(mano de obra|emplead|nomina|personal externo|externo)/.test(n);
-}
-function gastosForPeriod(mode, key){
-  const p = periodInfo(mode, key);
-  return (S.gastos||[]).filter(g => {
-    const raw = g.fecha || g.ts;
-    const d = raw ? new Date(raw) : (Number(g.ts) ? new Date(Number(g.ts)) : null);
-    if(!d || isNaN(d.getTime())) return false;
-    return d >= p.start && d < p.end;
-  });
-}
-function ordersToExcelRows(list, meta={}){
-  const escCell = v => String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  const th = h => `<th style="background:#2a120f;color:#fff3d6;border:1px solid #8b6b3d;padding:8px;text-align:left;font-size:12px">${escCell(h)}</th>`;
-  const td = (v, style='') => `<td style="border:1px solid #d8c7a3;padding:7px;font-size:12px;${style}">${escCell(v)}</td>`;
-  const row = cells => `<tr>${cells.join('')}</tr>`;
-  const orders = (list||[]).slice().sort((a,b)=> (Number(a.folio)||0) - (Number(b.folio)||0) || (orderDate(a)-orderDate(b)));
-  const gastos = Array.isArray(meta.gastos) ? meta.gastos : [];
-  const empGastos = gastos.filter(isEmployeeExpenseGasto);
-  const totalVentas = orders.filter(o=>o.status!=='Cancelado').reduce((s,o)=>s+orderTotal(o),0);
-  const totalPedidos = orders.length;
-  const totalGastos = gastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
-  const totalEmp = empGastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
-  const neto = totalVentas - totalGastos;
-
-  const summary = `
-    <table style="border-collapse:collapse;margin-bottom:18px;width:100%;max-width:760px">
-      <tr><td colspan="2" style="background:#4a1f1a;color:#fff3d6;padding:12px;font-size:18px;font-weight:bold;border:1px solid #8b6b3d">GOSTO BURRITOS — Cierre semanal</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Periodo</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(meta.label||'')}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Generado</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(new Date().toLocaleString('es-CO'))}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Pedidos</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(totalPedidos)}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Ventas válidas</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalVentas))}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Gastos del periodo</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalGastos))}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Gastos empleados/externos eliminados</td><td style="padding:8px;border:1px solid #d8c7a3">${escCell(money(totalEmp))}</td></tr>
-      <tr><td style="padding:8px;border:1px solid #d8c7a3;background:#fff8ea;font-weight:bold">Resultado (ventas - gastos)</td><td style="padding:8px;border:1px solid #d8c7a3;font-weight:bold">${escCell(money(neto))}</td></tr>
-    </table>`;
-
-  const headOrders = ['Folio','Fecha','Cliente','Teléfono','Entrega','Notas','Pago','Estado','Empleado','Items','Total'];
-  const orderRows = orders.map(p => row([
-    td(p.folio ?? ''),
-    td(fmtDate(p.date)),
-    td(p.name || ''),
-    td(p.phone || ''),
-    td(p.entrega || ''),
-    td(p.notas || ''),
-    td(metodoInfo(p.metodo).label),
-    td(p.status || ''),
-    td(p.employee || p.vendedor || p.empleado || 'Caja principal'),
-    td((p.items||[]).map(i=>`${i.qty}x ${i.name}`).join(' | ')),
-    td(Number(p.total)||0, 'text-align:right;mso-number-format:"$#,##0";')
-  ])).join('');
-
-  const headG = ['Fecha','Concepto','Categoría','Valor','Creado por','Tipo'];
-  const gastoRows = gastos.map(g => {
-    const emp = isEmployeeExpenseGasto(g);
-    return row([
-      td(g.fecha||''),
-      td(g.concepto||'Gasto'),
-      td(g.categoria||'General'),
-      td(Number(g.valor)||0, 'text-align:right;mso-number-format:"$#,##0";'),
-      td(g.creadoPor||''),
-      td(emp ? 'Empleado/externo (eliminado en cierre)' : 'Gasto', emp ? 'color:#8b0000;font-weight:bold' : '')
-    ]);
-  }).join('');
-
-  return `\uFEFF<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
-  <head><meta charset="UTF-8">
-  <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets>
-    <x:ExcelWorksheet><x:Name>Cierre</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet>
-  </x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->
-  <style>body{font-family:Arial,sans-serif;color:#2a120f} table{border-collapse:collapse} h2{color:#4a1f1a;margin:18px 0 8px}</style>
-  </head><body>
-    ${summary}
-    <h2>Pedidos</h2>
-    <table style="border-collapse:collapse;width:100%">
-      <thead><tr>${headOrders.map(th).join('')}</tr></thead>
-      <tbody>${orderRows || `<tr><td colspan="11" style="padding:10px;border:1px solid #d8c7a3">Sin pedidos</td></tr>`}</tbody>
-    </table>
-    <h2>Gastos del periodo</h2>
-    <table style="border-collapse:collapse;width:100%;max-width:980px">
-      <thead><tr>${headG.map(th).join('')}</tr></thead>
-      <tbody>${gastoRows || `<tr><td colspan="6" style="padding:10px;border:1px solid #d8c7a3">Sin gastos</td></tr>`}</tbody>
-    </table>
-  </body></html>`;
-}
-function downloadWeekExcel(key, label, orders, gastos=[]){
-  const safe = String(key||'semana').replace(/[^a-z0-9\-_:]/gi,'_');
-  const name = `gosto-cierre-${safe}.xls`;
-  download(name, ordersToExcelRows(orders, { label, gastos }), 'application/vnd.ms-excel;charset=utf-8;');
-  return name;
-}
-function sendWeekToWhatsApp(phone, text){
-  const url = `https://wa.me/${String(phone||'').replace(/\D/g,'')}?text=${encodeURIComponent(text)}`;
-  try{ window.open(url, '_blank'); }catch(e){}
-  return url;
-}
 function weekStart(d){
   const x = new Date(d); x.setHours(0,0,0,0);
   x.setDate(x.getDate() - ((x.getDay()+6)%7));
@@ -3791,7 +3710,6 @@ function reportSnapshot(mode, key){
     emps:Object.values(emps).sort((a,b)=>b.total-a.total),
     prods:Object.values(prods).sort((a,b)=>b.qty-a.qty||b.total-a.total).slice(0,5),
     days,
-    orders: list.map(o => ({...o})),
   };
 }
 function upsertReport(mode, key){
@@ -3827,80 +3745,233 @@ function syncReportHistory(){
     saveReportHistory();
   }
 }
-
-async function autoCloseWeekIfNeeded(force=false){
-  if(closingWeek || !S.ready) return;
-  if(!adminOK) return;
-  const now = new Date();
-  const curW = weekStart(now);
-  const curKey = periodKey('semanal', curW);
-  // Agrupar pedidos de semanas anteriores a la actual
-  const prev = S.orders.filter(o => {
-    const d = orderDate(o);
-    return d && d < curW;
-  });
-  if(!prev.length) return;
-  const groups = new Map();
-  prev.forEach(o => {
-    const k = periodKey('semanal', orderDate(o));
-    if(!k || k === curKey) return;
-    if(!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(o);
-  });
-  const keys = [...groups.keys()].sort();
-  const toClose = keys.filter(k => force || !isWeekClosed(k));
-  if(!toClose.length) return;
-  closingWeek = true;
-  try{
-    for(const key of toClose){
-      const list = groups.get(key) || [];
-      if(!list.length){ markWeekClosed(key); continue; }
-      const info = periodInfo('semanal', key);
-      const gastosPeriodo = gastosForPeriod('semanal', key);
-      const empGastos = gastosPeriodo.filter(isEmployeeExpenseGasto);
-      const totalVentas = list.filter(o=>o.status!=='Cancelado').reduce((s,o)=>s+orderTotal(o),0);
-      const totalGastos = gastosPeriodo.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
-      const totalEmp = empGastos.reduce((s,g)=>s+Math.max(0,Number(g.valor)||0),0);
-
-      // Guardar snapshot del reporte con pedidos y gastos
-      const snap = upsertReport('semanal', key);
-      snap.gastos = gastosPeriodo.map(g => ({...g}));
-      snap.empGastosEliminados = empGastos.map(g => ({...g}));
-      saveReportHistory();
-
-      // Exportar Excel con mejor presentación
-      downloadWeekExcel(key, info.label, list, gastosPeriodo);
-
-      // Eliminar gastos de empleados/externos del periodo
-      if(empGastos.length) await Store.deleteGastos(empGastos.map(g=>g.id).filter(Boolean));
-
-      // Eliminar pedidos de esa semana (reinicio)
-      const ids = list.map(o => o.id).filter(Boolean);
-      await Store.deleteOrders(ids);
-      markWeekClosed(key);
-
-      // Enviar resumen por WhatsApp (abre chat con mensaje prellenado)
-      const waText = [
-        `*GOSTO BURRITOS - Cierre semanal*`,
-        `Periodo: ${info.label}`,
-        `Pedidos: ${list.length}`,
-        `Ventas válidas: ${money(totalVentas)}`,
-        `Gastos del periodo: ${money(totalGastos)}`,
-        `Gastos empleados/externos eliminados: ${money(totalEmp)}`,
-        `Resultado: ${money(totalVentas - totalGastos)}`,
-        ``,
-        `Se descargó el Excel del cierre. Por favor adjunta el archivo Excel en este chat.`
-      ].join('\n');
-      sendWeekToWhatsApp('573215044698', waText);
-
-      toast(`Semana cerrada: ${info.label}. Excel descargado, ${empGastos.length} gasto(s) de empleado/externo eliminado(s), ${list.length} pedido(s) reiniciado(s).`, 'ok', 5200);
+/* ─────────── CIERRES SEMANALES (ARCHIVO + ENVÍO) ─────────── */
+function saveWeeklyClosures(){
+  try{ localStorage.setItem(KCIERRE, JSON.stringify(weeklyClosures)); return true; }
+  catch(e){ return false; }
+}
+function weekRangeFromKey(key){
+  const info = periodInfo('semanal', key);
+  return { start: info.start, end: info.end, label: info.label, key };
+}
+function monthKeyFromDate(d){
+  const x = new Date(d); return x.getFullYear() + '-' + String(x.getMonth()+1).padStart(2,'0');
+}
+function monthLabel(key){
+  const [y,m] = String(key||'').split('-').map(Number);
+  const d = new Date(y,(m||1)-1,1);
+  return d.toLocaleDateString('es-CO',{month:'long',year:'numeric'});
+}
+function closureDocName(c, ext){
+  const d = new Date(c.from);
+  const iso = dayKey(weekStart(d));
+  return `gosto-ventas-semana-${iso}.${ext}`;
+}
+function ordersForWeek(key){
+  const r = weekRangeFromKey(key);
+  return S.orders.filter(o => { const d = orderDate(o); return d >= r.start && d < r.end; })
+    .sort((a,b)=>orderDate(a)-orderDate(b));
+}
+function buildWeeklyArchive(key, sourceOrders){
+  const r = weekRangeFromKey(key);
+  const list = (sourceOrders || ordersForWeek(key)).slice().sort((a,b)=>orderDate(a)-orderDate(b));
+  const valid = list.filter(o => o.status !== 'Cancelado');
+  const ventas = valid.reduce((s,o)=>s+orderTotal(o),0);
+  const unidades = valid.reduce((s,o)=>s+orderUnits(o),0);
+  const costo = valid.reduce((s,o)=>s+orderCost(o),0);
+  const rows = list.map(o => ({
+    id:o.id||'', folio:o.folio||'', ts:orderDate(o).getTime(), fecha:fmtDate(o.date||o.ts),
+    cliente:o.name||'', telefono:o.phone||'', entrega:o.entrega||'', metodo:metodoInfo(o.metodo).label,
+    estado:o.status||'', items:(o.items||[]).map(i=>`${i.qty}x ${i.name}`).join(' | '),
+    total:orderTotal(o), unidades:orderUnits(o), costo:orderCost(o)
+  }));
+  return {
+    key, mode:'semanal', label:r.label, from:r.start.getTime(), to:r.end.getTime(),
+    month:monthKeyFromDate(r.start), monthLabel:monthLabel(monthKeyFromDate(r.start)),
+    createdAt:Date.now(), ventas, pedidos:list.length, pedidosValidos:valid.length,
+    unidades, costo, ganancia:ventas-costo, ticket:valid.length?ventas/valid.length:0,
+    rows
+  };
+}
+function closureRowKey(r){
+  return r.id || [r.folio,r.fecha,r.cliente].join('|');
+}
+function recomputeClosureTotals(c, prev){
+  const rows = c.rows || [];
+  const valid = rows.filter(r => r.estado !== 'Cancelado');
+  c.pedidos = rows.length;
+  c.pedidosValidos = valid.length;
+  c.ventas = valid.reduce((s,r)=>s+(Number(r.total)||0),0);
+  c.unidades = valid.reduce((s,r)=>s+(Number(r.unidades)||0),0);
+  const complete = valid.every(r => Number.isFinite(Number(r.costo)));
+  if(complete) c.costo = valid.reduce((s,r)=>s+(Number(r.costo)||0),0);
+  else if(prev && Number.isFinite(Number(prev.costo))) c.costo = Number(prev.costo);
+  else delete c.costo;
+  c.ganancia = Number.isFinite(Number(c.costo)) ? c.ventas - Number(c.costo)
+    : (prev && Number.isFinite(Number(prev.ganancia)) ? Number(prev.ganancia) : c.ventas);
+  c.ticket = valid.length ? c.ventas / valid.length : 0;
+  return c;
+}
+function upsertWeeklyClosure(key, sourceOrders){
+  const snap = buildWeeklyArchive(key, sourceOrders);
+  const prev = weeklyClosures.slice();
+  const before = closureByKey(key);
+  const i = weeklyClosures.findIndex(c => c.key === key);
+  if(i>=0){
+    /* Fusiona lo ya archivado con lo que siga existiendo: si un borrado
+       falló a medias y se reintenta, no se pierde ningún pedido del cierre. */
+    if(before && Array.isArray(before.rows) && before.rows.length){
+      const map = new Map();
+      before.rows.forEach(r => map.set(closureRowKey(r), r));
+      snap.rows.forEach(r => map.set(closureRowKey(r), r));
+      snap.rows = [...map.values()].sort((a,b)=>(Number(a.ts)||0)-(Number(b.ts)||0));
+      snap.createdAt = before.createdAt || snap.createdAt;
+      recomputeClosureTotals(snap, before);
     }
-    if(adminOK) render();
-  }catch(e){
-    console.warn('autoCloseWeekIfNeeded:', e);
-    toast('No se pudo cerrar la semana automáticamente: ' + (e.message||e), 'err');
+    weeklyClosures[i] = { ...before, ...snap };
+  } else {
+    weeklyClosures.push(snap);
+  }
+  weeklyClosures.sort((a,b)=>(b.from||0)-(a.from||0));
+  /* conserva hasta 5 años; nunca descarta en silencio el cierre que se está guardando */
+  if(weeklyClosures.length > 260) weeklyClosures = weeklyClosures.slice(0,260);
+  if(!weeklyClosures.some(c=>c.key===key)){
+    weeklyClosures = prev;
+    return { closure: closureByKey(key), saved:false };
+  }
+  const saved = saveWeeklyClosures();
+  if(!saved){
+    weeklyClosures = prev; // no dejar un cierre visible que no quedó guardado
+    return { closure: closureByKey(key), saved:false };
+  }
+  return { closure: weeklyClosures.find(c=>c.key===key), saved:true };
+}
+function closureByKey(key){ return weeklyClosures.find(c => c.key === key) || null; }
+function ensureClosureSelection(){
+  const months = [...new Set(weeklyClosures.map(c=>c.month))].sort().reverse();
+  if(!closureMonth || !months.includes(closureMonth)) closureMonth = months[0] || monthKeyFromDate(new Date());
+  const weeks = weeklyClosures.filter(c=>c.month===closureMonth).sort((a,b)=>(b.from||0)-(a.from||0));
+  if(!closureWeek || !weeks.some(c=>c.key===closureWeek)) closureWeek = weeks[0]?.key || '';
+}
+function downloadBlob(name, blob){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 1500);
+}
+function downloadClosureExcel(c){
+  const rows = (c.rows||[]).map(r=>`<tr><td>${esc(r.folio)}</td><td>${esc(r.fecha)}</td><td>${esc(r.cliente)}</td><td>${esc(r.telefono)}</td><td>${esc(r.entrega)}</td><td>${esc(r.metodo)}</td><td>${esc(r.estado)}</td><td>${esc(r.items)}</td><td>${r.unidades}</td><td>${r.total}</td></tr>`).join('');
+  const html = `<!doctype html><html><head><meta charset="UTF-8"></head><body>
+    <h2>Gosto - Reporte semanal</h2>
+    <p>${esc(c.label)}</p>
+    <p>Ventas: ${money(c.ventas)} | Pedidos: ${c.pedidos} | Unidades: ${c.unidades} | Ganancia: ${money(c.ganancia)}</p>
+    <table border="1" cellspacing="0" cellpadding="4">
+      <tr><th>Folio</th><th>Fecha</th><th>Cliente</th><th>Teléfono</th><th>Entrega</th><th>Pago</th><th>Estado</th><th>Items</th><th>Unidades</th><th>Total</th></tr>
+      ${rows || '<tr><td colspan="10">Sin pedidos</td></tr>'}
+    </table></body></html>`;
+  downloadBlob(closureDocName(c,'xls'), new Blob([html], {type:'application/vnd.ms-excel;charset=utf-8;'}));
+}
+function downloadClosurePDF(c){
+  const rows = (c.rows||[]).map(r=>`<tr><td>${esc(r.folio)}</td><td>${esc(r.fecha)}</td><td>${esc(r.cliente)}</td><td>${esc(r.telefono)}</td><td>${esc(r.estado)}</td><td>${esc(r.items)}</td><td style="text-align:right">${money(r.total)}</td></tr>`).join('');
+  const w = window.open('', '_blank');
+  if(!w){ toast('Permite ventanas emergentes para generar el PDF','err'); return; }
+  w.document.write(`<!doctype html><html><head><meta charset="UTF-8"><title>${esc(closureDocName(c,'pdf'))}</title>
+  <style>body{font-family:Arial,sans-serif;padding:24px;color:#222}h1{margin:0 0 6px;color:#5C0F1E} .mut{color:#666} table{width:100%;border-collapse:collapse;margin-top:16px;font-size:12px} th,td{border:1px solid #ddd;padding:6px;vertical-align:top} th{background:#F7F1E6} .kpis{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0} .kpi{border:1px solid #e6dcc8;border-radius:10px;padding:10px 12px;min-width:120px} .kpi b{display:block;font-size:18px;color:#5C0F1E} @media print{body{padding:0}}</style>
+  </head><body>
+    <h1>Gosto · Reporte semanal de ventas</h1>
+    <div class="mut">${esc(c.label)}</div>
+    <div class="kpis">
+      <div class="kpi"><span>Ventas</span><b>${money(c.ventas)}</b></div>
+      <div class="kpi"><span>Pedidos</span><b>${c.pedidos}</b></div>
+      <div class="kpi"><span>Unidades</span><b>${c.unidades}</b></div>
+      <div class="kpi"><span>Ganancia</span><b>${money(c.ganancia)}</b></div>
+    </div>
+    <table><thead><tr><th>Folio</th><th>Fecha</th><th>Cliente</th><th>Teléfono</th><th>Estado</th><th>Items</th><th>Total</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7">Sin pedidos en esta semana.</td></tr>'}</tbody></table>
+    <p class="mut" style="margin-top:14px">Generado: ${new Date(c.createdAt||Date.now()).toLocaleString('es-CO')}</p>
+    <script>window.onload=()=>{window.print();};<\/script>
+  </body></html>`);
+  w.document.close();
+}
+async function shareClosureWhatsApp(c){
+  const num = '573215044698';
+  const text = encodeURIComponent([
+    `Gosto - Cierre semanal ${c.label}`,
+    `Ventas: ${money(c.ventas)}`,
+    `Pedidos: ${c.pedidos}`,
+    `Unidades: ${c.unidades}`,
+    `Ganancia: ${money(c.ganancia)}`,
+    '',
+    'Adjunto/comparto el reporte PDF y Excel generado desde el panel.'
+  ].join('\n'));
+  // primero abre el chat (así el navegador no lo bloquea) y luego prepara los archivos
+  window.open(`https://wa.me/${num}?text=${text}`, '_blank', 'noopener');
+  downloadClosureExcel(c);
+  downloadClosurePDF(c);
+  toast('Chat abierto y archivos generados. Adjunta el Excel y guarda el PDF para enviarlos.');
+}
+async function closeWeek(key, opts={}){
+  const weekOrders = ordersForWeek(key);
+  const { closure, saved } = upsertWeeklyClosure(key, weekOrders);
+  if(!saved){
+    toast('No se pudo guardar el cierre en este navegador. No se borraron pedidos.','err');
+    return { closure, deleted:0, saved:false };
+  }
+  let deleted = 0;
+  if(opts.deleteOrders){
+    const ids = weekOrders.map(o=>o.id).filter(Boolean);
+    if(ids.length){
+      await Store.deleteOrders(ids);
+      // en firestore el snapshot actualizará S.orders; en local ya se actualizó
+      if(Store.mode !== 'firestore') S.orders = S.orders.filter(o => !ids.includes(o.id));
+      deleted = ids.length;
+    }
+  }
+  return { closure, deleted, saved:true };
+}
+async function autoClosePastWeeks(){
+  if(!S.ready || !(isAdmin && adminOK) || isEmployee || autoCloseRunning) return;
+  const currentKey = periodKey('semanal', new Date());
+  if(autoCloseWeekDone === currentKey) return;
+  autoCloseRunning = true;
+  try{
+    const now = new Date();
+    const currentWeekStart = weekStart(now);
+    const candidates = new Set();
+    // últimas 8 semanas completas
+    for(let i=1;i<=8;i++){
+      const d = new Date(currentWeekStart); d.setDate(d.getDate() - (7*i));
+      candidates.add(periodKey('semanal', d));
+    }
+    // cualquier semana antigua que todavía tenga pedidos sin archivar
+    S.orders.forEach(o=>{
+      const d = orderDate(o);
+      if(d && d < currentWeekStart) candidates.add(periodKey('semanal', d));
+    });
+    let closedAny = false;
+    for(const key of [...candidates].sort().reverse()){
+      const r = weekRangeFromKey(key);
+      if(r.end > currentWeekStart) continue; // solo semanas ya terminadas
+      const exists = closureByKey(key);
+      const weekOrders = ordersForWeek(key);
+      if(exists && !weekOrders.length) continue; // ya cerrado y sin pedidos pendientes
+      if(!exists && !weekOrders.length) continue; // nada que cerrar
+      try{
+        // Guardar archivo y borrar pedidos de esa semana cerrada
+        const res = await closeWeek(key, { deleteOrders:true });
+        if(res.saved) closedAny = true;
+      }catch(err){
+        console.warn('cierre semanal:', key, err);
+        toast('No se pudo cerrar la semana ' + key + ': ' + (err?.message || err), 'err');
+      }
+    }
+    if(closedAny){
+      toast('Se cerró la semana: archivo guardado y pedidos archivados. Descarga el PDF/Excel en Reportes → Archivos semanales.', 'ok');
+      render();
+    }
   }finally{
-    closingWeek = false;
+    autoCloseRunning = false;
+    autoCloseWeekDone = currentKey;
   }
 }
 function topProducts(limit = 5){
@@ -4877,7 +4948,6 @@ function paintOrders(){
       : S.orders.filter(o=>o.status===v).length;
     const ct = c.querySelector('.ct'); if(ct) ct.textContent = n;
   });
-  autoCloseWeekIfNeeded().catch(console.warn);
 }
 
 /* ═══════════════ ACCIONES ADMIN ═══════════════ */
@@ -5484,15 +5554,34 @@ document.addEventListener('click', async e => {
       render();
       break;
     }
-    case 'repexcel': {
-      const mode = el.dataset.mode === 'diario' ? 'diario' : 'semanal';
-      const key = el.dataset.k || periodKey(mode, new Date());
-      const rep = reportHistory.find(r => r.mode===mode && r.key===key) || reportSnapshot(mode, key);
-      const list = Array.isArray(rep.orders) ? rep.orders : reportSnapshot(mode, key).orders;
-      const gastos = Array.isArray(rep.gastos) ? rep.gastos : gastosForPeriod(mode, key);
-      if(!list.length && !gastos.length) return toast('No hay datos para exportar en este periodo','err');
-      downloadWeekExcel(key, rep.label || key, list, gastos);
-      toast('Excel descargado: ' + (rep.label||key));
+
+    case 'closurepdf': {
+      const c = closureByKey(el.dataset.k);
+      if(c) downloadClosurePDF(c); else toast('No se encontró ese cierre','err');
+      break;
+    }
+    case 'closurexls': {
+      const c = closureByKey(el.dataset.k);
+      if(c) downloadClosureExcel(c); else toast('No se encontró ese cierre','err');
+      break;
+    }
+    case 'closurewa': {
+      const c = closureByKey(el.dataset.k);
+      if(c) await shareClosureWhatsApp(c); else toast('No se encontró ese cierre','err');
+      break;
+    }
+    case 'closureclose': {
+      const d = new Date(weekStart(new Date())); d.setDate(d.getDate() - 7);
+      const key = periodKey('semanal', d);
+      const list = ordersForWeek(key);
+      if(!list.length) return toast('La semana pasada no tiene pedidos para cerrar','err');
+      const weekLabel = periodInfo('semanal', key).label;
+      if(!confirm(`¿Cerrar la semana del ${weekLabel}? Se guardará el PDF/Excel y se borrarán ${list.length} pedido(s) de esa semana.`)) break;
+      const res = await closeWeek(key, { deleteOrders:true });
+      if(!res.saved) break;
+      closureMonth = res.closure.month; closureWeek = res.closure.key;
+      toast(`Semana cerrada: ${res.deleted} pedido(s) archivados.`);
+      render();
       break;
     }
 
@@ -5632,6 +5721,8 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const el = e.target.closest?.('[data-act]');
   if(el?.dataset.act === 'pedstatus') setStatus(el.dataset.id, el.value);
+  if(el?.dataset.act === 'closuremonth'){ closureMonth = el.value; closureWeek=''; ensureClosureSelection(); render(); }
+  if(el?.dataset.act === 'closureweek'){ closureWeek = el.value; render(); }
   if(e.target.id === 'f_entrega'){
     const isDom = e.target.value === 'Domicilio';
     const l = $('#wrapNotas')?.querySelector('label');
@@ -5659,7 +5750,6 @@ window.addEventListener('hashchange', () => {
   if(to) adminTab = tab;
   adminOK = S.user ? true : sessionStorage.getItem('gosto_admin') === '1';
   closeAdminSide(); closeSheet(true); render(); scrollTop(0); startWatch();
-  if(adminOK) autoCloseWeekIfNeeded().catch(console.warn);
 });
 
 /* ═══════════════ ARRANQUE ═══════════════ */
@@ -5688,7 +5778,6 @@ function startWatch(){
   await Store.loadStock();   /* datos públicos: stock disponible para la tienda */
   render();
   startWatch();
-  if(adminOK) autoCloseWeekIfNeeded().catch(console.warn);
 })();
 </script></body>
 </html>
